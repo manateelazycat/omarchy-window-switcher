@@ -564,6 +564,12 @@ Item {
 
     onOverviewEntriesChanged: reconcileFocusedWorkspaceTimer.restart()
 
+    Component.onCompleted: {
+        const addresses = (ToplevelManager.toplevels.values ?? []).map(toplevel =>
+            ServiceManager.workspace.normalizeAddress(toplevel.HyprlandToplevel?.address));
+        WindowPreviewCache.prune(addresses);
+    }
+
     // A dragged window remains visually attached to the source surface. When
     // it crosses to another monitor, draw a lightweight proxy on the target
     // surface so the destination card and pointer still have visible context.
@@ -885,6 +891,8 @@ Item {
                     property int monitorId: windowData?.monitor
                     property var monitor: ServiceManager.workspace.monitors.find(m => m.id === monitorId)
                     property string address: modelData
+                    windowAddress: address
+                    isWorkspaceActive: (window.monitor?.activeWorkspace?.id ?? -1) === window.liveWorkspaceId
                     property var modelToplevel: {
                         const values = ToplevelManager.toplevels.values;
                         for (let i = 0; i < values.length; ++i) {

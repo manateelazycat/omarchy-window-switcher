@@ -349,3 +349,27 @@ test("README credits both upstream projects", () => {
   assert.equal(fs.existsSync(path.join(root, "licenses/ORBIT-LICENSE")), true);
   assert.equal(fs.existsSync(path.join(root, "licenses/OVERVIEW-WORKSPACES-LICENSE")), true);
 });
+
+test("WindowPreviewCache detects uniform white frames and caches valid grabs per window", () => {
+  const vm = require("node:vm");
+  const source = read("overview/WindowPreviewCache.qml");
+  const cache = { entries: ({}) };
+  const context = vm.createContext({ root: cache });
+  for (const name of ["normalizeKey", "urlFor", "store", "prune", "isUniformWhite"]) {
+    const match = source.match(new RegExp(`    function ${name}\\([^]*?\\n    }`));
+    assert.ok(match, `missing ${name}`);
+    vm.runInContext(match[0], context);
+    cache[name] = context[name];
+  }
+  assert.equal(cache.isUniformWhite([255, 255, 255, 255, 252, 254, 255, 255]), true);
+  assert.equal(cache.isUniformWhite([255, 255, 255, 255, 247, 255, 255, 255]), false);
+  assert.equal(cache.isUniformWhite([255, 255, 255, 0]), false);
+  assert.equal(cache.isUniformWhite([]), false);
+
+  cache.store("0xABC", { url: "itemgrabber:#1" });
+  assert.equal(cache.urlFor("0xabc"), "itemgrabber:#1");
+  cache.store("0xDEF", { url: "itemgrabber:#2" });
+  cache.prune(["0xabc"]);
+  assert.equal(cache.urlFor("0xABC"), "itemgrabber:#1");
+  assert.equal(cache.urlFor("0xDEF"), "");
+});

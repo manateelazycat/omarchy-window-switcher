@@ -3,6 +3,7 @@ import "."
 import qs.Commons as Commons
 import qs.Ui
 import QtQuick
+import QtQuick.Window
 import Quickshell
 import Quickshell.Wayland
 import "ColorUtils.js" as ColorUtils
@@ -11,6 +12,8 @@ Item { // Window
     id: root
     property var toplevel
     property var windowData
+    property string windowAddress: ""
+    property bool isWorkspaceActive: false
     property bool captureActive: true
     property var monitorData
     property var scale
@@ -147,8 +150,14 @@ Item { // Window
     property bool slot1Armed: false
     property url freezeUrl: ""
     property var captureToplevel: null
+    property bool detectedBlankWhite: false
+    property var probeGrab: null
+    readonly property string cachedPreviewUrl: WindowPreviewCache.urlFor(root.windowAddress || root.windowData?.address)
     readonly property bool anyPreviewContent: preview0.hasContent || preview1.hasContent
-    readonly property bool showingFreeze: !root.anyPreviewContent && root.freezeUrl != ""
+    readonly property bool showingFreeze: !root.detectedBlankWhite && !root.anyPreviewContent && root.freezeUrl != ""
+    readonly property bool usingCachedFallback: root.detectedBlankWhite && root.cachedPreviewUrl.length > 0
+    readonly property bool usingIconFallback: root.detectedBlankWhite && root.cachedPreviewUrl.length === 0
+    readonly property string resolvedAddress: String(root.windowAddress || root.windowData?.address || "")
 
     function rememberToplevel() {
         if (root.toplevel)
@@ -183,7 +192,7 @@ Item { // Window
             root.slot1Armed = false;
         else
             root.slot0Armed = false;
-        root.snapshotPreview();
+        blankProbeTimer.restart();
     }
 
     // Return the grab result itself so the caller can keep the in-memory image
@@ -203,12 +212,27 @@ Item { // Window
         // one event-loop turn after it has lost its window. QQuickItem refuses
         // grabToImage in that state; more importantly, calling into the old
         // scene graph during hot reload can keep the shared shell busy.
-        if (!root.anyPreviewContent || !previewHost.window)
+        if (!root.anyPreviewContent || !previewHost.Window.window || root.detectedBlankWhite)
             return;
         previewHost.grabToImage(result => {
-            if (result?.url)
-                root.freezeUrl = result.url;
+            if (!result?.url)
+                return;
+            root.freezeUrl = result.url;
+            if (root.isWorkspaceActive && root.resolvedAddress.length > 0)
+                WindowPreviewCache.store(root.resolvedAddress, result);
         });
+    }
+
+    function probePreviewFrame() {
+        if (!root.captureActive || !root.anyPreviewContent || !previewHost.Window.window)
+            return;
+        previewHost.grabToImage(result => {
+            if (!result?.url)
+                return;
+            root.probeGrab = result;
+            probeImage.source = "";
+            probeImage.source = result.url;
+        }, Qt.size(24, 14));
     }
 
     onToplevelChanged: root.rememberToplevel()
@@ -227,6 +251,7 @@ Item { // Window
 
     onCaptureActiveChanged: {
         if (root.captureActive) {
+            root.detectedBlankWhite = false;
             root.armFront();
         } else {
             root.slot0Armed = false;
@@ -234,17 +259,26 @@ Item { // Window
             root.captureAttempt = 0;
             root.freezeUrl = "";
             root.everHadContent = false;
+            root.detectedBlankWhite = false;
+            root.probeGrab = null;
         }
     }
 
-    // Keep a recent file-backed frame available while the live capture is
-    // replaced. A move can stop both ScreencopyView slots for a short period.
+    // Keep a recent frame available while the live capture is replaced, and
+    // probe for uniform white frames exported by idle background workspaces.
+    Timer {
+        id: blankProbeTimer
+        interval: 80
+        repeat: false
+        onTriggered: root.probePreviewFrame()
+    }
+
     Timer {
         id: freezeTimer
         interval: 400
         repeat: true
         running: root.captureActive && root.anyPreviewContent
-        onTriggered: root.snapshotPreview()
+        onTriggered: root.probePreviewFrame()
     }
 
     Timer {
@@ -270,6 +304,7 @@ Item { // Window
     Item {
         id: previewHost
         anchors.fill: parent
+        opacity: root.detectedBlankWhite ? 0 : 1
 
         ScreencopyView {
             id: preview0
@@ -304,6 +339,85 @@ Item { // Window
             onStopped: {
                 if (root.frontSlot === 1)
                     root.recaptureNow();
+            }
+        }
+    }
+
+    Image {
+        id: probeImage
+        width: 24
+        height: 14
+        opacity: 0
+        cache: false
+        onStatusChanged: {
+            if (status === Image.Ready)
+                probeCanvas.requestPaint();
+        }
+    }
+
+    Canvas {
+        id: probeCanvas
+        width: 24
+        height: 14
+        opacity: 0
+        renderTarget: Canvas.Image
+        onPaint: {
+            if (probeImage.status !== Image.Ready)
+                return;
+            const ctx = getContext("2d");
+            ctx.clearRect(0, 0, width, height);
+            ctx.drawImage(probeImage, 0, 0, width, height);
+            const data = ctx.getImageData(0, 0, width, height).data;
+            const isBlank = WindowPreviewCache.isUniformWhite(data);
+            root.detectedBlankWhite = isBlank;
+            if (!isBlank)
+                root.snapshotPreview();
+        }
+    }
+
+    Image {
+        id: cachedPreviewImage
+        anchors.fill: parent
+        visible: root.usingCachedFallback
+        source: root.usingCachedFallback ? root.cachedPreviewUrl : ""
+        fillMode: Image.Stretch
+        asynchronous: false
+        cache: false
+        smooth: true
+    }
+
+    Rectangle {
+        id: blankFallback
+        anchors.fill: parent
+        visible: root.usingIconFallback
+        color: Appearance.colors.colSurfaceContainerLow
+
+        Column {
+            anchors.centerIn: parent
+            width: Math.max(24, parent.width - 16)
+            spacing: Math.max(4, Math.min(10, parent.height * 0.04))
+
+            StyledImage {
+                anchors.horizontalCenter: parent.horizontalCenter
+                width: Math.max(24, Math.min(64, blankFallback.height * 0.24))
+                height: width
+                visible: root.usingIconFallback && source !== ""
+                source: root.usingIconFallback
+                    ? AppSearch.windowIconSource(root.windowData?.class || root.windowData?.initialClass || "")
+                    : ""
+                mipmap: true
+            }
+
+            StyledText {
+                width: parent.width
+                horizontalAlignment: Text.AlignHCenter
+                text: root.windowData?.title || root.windowData?.initialTitle || root.windowData?.class || ""
+                color: Appearance.colors.colOnLayer1
+                opacity: 0.85
+                font.pixelSize: Math.max(10, Math.min(14, Math.round(blankFallback.height * 0.055)))
+                elide: Text.ElideRight
+                maximumLineCount: 2
+                wrapMode: Text.Wrap
             }
         }
     }
